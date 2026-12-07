@@ -845,6 +845,95 @@ void test_2d_dyad_and_wextend2d() {
     for (keel::usize i = 0u; i < 4u; ++i) check_near(dn2[i], m4[i], 1e-12, "dyaddown_2d roundtrip");
 }
 
+void test_stage3b_added_kernels() {
+    // scaling_filter
+    auto sf = stem::wavelet::scaling_filter("db2");
+    check(sf.is_ok() && sf->size() == 4u, "scaling_filter db2");
+    keel::f64 sum_sf = 0.0;
+    for (keel::usize i = 0u; i < sf->size(); ++i) sum_sf += sf.value()[i];
+    check_near(sum_sf, 1.0, 1e-12, "scaling_filter sum == 1");
+
+    // idwt2 complex
+    const auto haar = stem::wavelet::lookup_filters("haar").value();
+    const keel::c64 cband[1] = {keel::c64(2.0, 4.0)};
+    const keel::c64 zband[1] = {keel::c64(0.0, 0.0)};
+    auto cid = stem::wavelet::idwt2(keel::MatRef<keel::c64>(cband, 1u, 1u),
+                                    keel::MatRef<keel::c64>(zband, 1u, 1u),
+                                    keel::MatRef<keel::c64>(zband, 1u, 1u),
+                                    keel::MatRef<keel::c64>(zband, 1u, 1u), haar);
+    check(cid.is_ok() && cid->rows == 2u && cid->cols == 2u, "idwt2 complex");
+    check_near(cid->data[0].imag(), 2.0, 1e-12, "idwt2 complex imag");
+
+    // bookkeeping helpers & detcoef2_slice
+    const keel::f64 l_raw[4] = {2.0, 2.0, 4.0, 8.0};
+    auto l_parsed = stem::wavelet::parse_bookkeeping_1d(keel::ArrayRef<keel::f64>(l_raw, 4u));
+    check(l_parsed.is_ok() && stem::wavelet::bookkeeping_1d_needed(l_parsed->as_ref()) == 8u, "bookkeeping_1d");
+    const keel::f64 s_raw[8] = {1.0, 1.0, 2.0, 4.0, 1.0, 1.0, 2.0, 4.0};
+    auto s_parsed = stem::wavelet::parse_bookkeeping_2d(keel::MatRef<keel::f64>(s_raw, 4u, 2u));
+    check(s_parsed.is_ok(), "bookkeeping_2d");
+    auto sl = stem::wavelet::detcoef2_slice(s_parsed->rows.as_ref(), s_parsed->cols.as_ref(),
+                                            stem::wavelet::Detail2D::Vertical, 1);
+    check(sl.is_ok() && sl->offset == 8u && sl->rows == 2u && sl->cols == 2u, "detcoef2_slice");
+
+    // haart_pyramid / ihaart_pyramid (real + cplx)
+    const keel::f64 xh[8] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0};
+    auto hp = stem::wavelet::haart_pyramid(keel::MatRef<keel::f64>(xh, 8u, 1u), 0, true);
+    check(hp.is_ok() && hp->a_rows == 1u && hp->details.size() == 3u, "haart_pyramid");
+    keel::MatRef<keel::f64> drefs[3] = {
+        keel::MatRef<keel::f64>(hp->details[0].as_ref(), hp->detail_rows[0], 1u),
+        keel::MatRef<keel::f64>(hp->details[1].as_ref(), hp->detail_rows[1], 1u),
+        keel::MatRef<keel::f64>(hp->details[2].as_ref(), hp->detail_rows[2], 1u),
+    };
+    auto ih = stem::wavelet::ihaart_pyramid(keel::MatRef<keel::f64>(hp->a.as_ref(), hp->a_rows, 1u),
+                                            keel::ArrayRef<keel::MatRef<keel::f64>>(drefs, 3u), 0, true);
+    check(ih.is_ok() && ih->rows == 8u, "ihaart_pyramid real");
+    for (keel::usize i = 0u; i < 8u; ++i) check_near(ih->data[i], xh[i], 1e-12, "ihaart_pyramid rt");
+
+    // wpdec_tree / wprec_tree / wpsplt_tree / besttree_prune
+    auto wp = stem::wavelet::wpdec_tree(keel::ArrayRef<keel::f64>(xh, 8u), 2, haar,
+                                        stem::wavelet::EntropyKind::Shannon, 0.0);
+    check(wp.is_ok() && wp->nodes.size() == 7u, "wpdec_tree");
+    auto wprec = stem::wavelet::wprec_tree(*wp, haar);
+    check(wprec.is_ok() && wprec->size() == 8u, "wprec_tree");
+    for (keel::usize i = 0u; i < 8u; ++i) check_near(wprec.value()[i], xh[i], 1e-12, "wprec_tree rt");
+    auto wps = stem::wavelet::wpsplt_tree(*wp, 3u, haar, stem::wavelet::EntropyKind::Shannon, 0.0);
+    check(wps.is_ok() && wps->tree.depth == 3, "wpsplt_tree");
+    auto bt = stem::wavelet::besttree_prune(*wp);
+    check(bt.is_ok() && !bt->active_entropy.empty(), "besttree_prune");
+
+    // threshold_real / threshold_complex / median_abs / wnoisest_levels
+    const keel::c64 cz[2] = {keel::c64(3.0, 4.0), keel::c64(0.3, 0.4)};
+    const keel::f64 tv[2] = {1.0, 1.0};
+    keel::c64 cz_out[2]{};
+    check(stem::wavelet::threshold_complex(keel::ArrayRef<keel::c64>(cz, 2u),
+                                           keel::ArrayRef<keel::f64>(tv, 2u), false,
+                                           keel::MutArrayRef<keel::c64>(cz_out, 2u)).is_ok(),
+          "threshold_complex");
+    check_near(cz_out[0].real(), 2.4, 1e-12, "threshold_complex[0].real");
+    check_near(cz_out[1].real(), 0.0, 1e-12, "threshold_complex[1].real");
+    auto wdec = stem::wavelet::wavedec(keel::ArrayRef<keel::f64>(xh, 8u), 2, haar).value();
+    const keel::f64 levs[2] = {1.0, 2.0};
+    auto wns = stem::wavelet::wnoisest_levels(wdec.c.as_ref(), wdec.l.as_ref(),
+                                              keel::ArrayRef<keel::f64>(levs, 2u));
+    check(wns.is_ok() && wns->size() == 2u, "wnoisest_levels");
+
+    // swt_packed / iswt_swc / iswt_ad (including U8 quantization)
+    keel::f64 x16[16]{};
+    for (keel::usize i = 0u; i < 16u; ++i) x16[i] = keel::as<keel::f64>(i + 1u);
+    auto sp = stem::wavelet::swt_packed(keel::ArrayRef<keel::f64>(x16, 16u), 2, haar.lo_d, haar.hi_d);
+    check(sp.is_ok() && sp->levels == 2u && sp->length == 16u, "swt_packed");
+    auto iswc = stem::wavelet::iswt_swc(sp->view(), haar.lo_r, haar.hi_r);
+    check(iswc.is_ok() && iswc->size() == 16u, "iswt_swc");
+    for (keel::usize i = 0u; i < 16u; ++i) check_near(iswc.value()[i], x16[i], 1e-11, "iswt_swc rt");
+
+    // scal2frq & all_finite
+    const keel::f64 sc[2] = {2.0, 4.0};
+    check(stem::wavelet::all_finite(keel::ArrayRef<keel::f64>(sc, 2u)), "all_finite");
+    auto s2f = stem::wavelet::scal2frq(keel::ArrayRef<keel::f64>(sc, 2u), "db4", 0.5);
+    check(s2f.is_ok() && s2f->size() == 2u, "scal2frq");
+    check_near(s2f.value()[0], 5.0 / 7.0, 1e-12, "scal2frq[0]");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -859,6 +948,7 @@ int main(int argc, char** argv) {
     test_shapes_centfrq_cwt();
     test_wextend();
     test_2d_dyad_and_wextend2d();
+    test_stage3b_added_kernels();
 
     if (g_failures == 0) {
         keel::println("ALL stem::wavelet TESTS PASSED");

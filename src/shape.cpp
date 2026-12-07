@@ -799,4 +799,30 @@ Result<CwtResult> cwt(ArrayRef<f64> x, f64 sample_rate, const CwtOptions& opts, 
     return res;
 }
 
+bool all_finite(ArrayRef<f64> x) noexcept {
+    for (usize i = 0u; i < x.size(); ++i) {
+        if (!keel::is_finite(x[i])) return false;
+    }
+    return true;
+}
+
+Result<Array<f64>> scal2frq(ArrayRef<f64> scales, StringRef wname, f64 delta, Allocator* alloc) {
+    if (scales.empty() || wname.empty() || !keel::is_finite(delta) || !(delta > 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    for (usize i = 0u; i < scales.size(); ++i) {
+        if (!keel::is_finite(scales[i]) || !(scales[i] > 0.0)) {
+            return ErrorCode::InvalidArgument;
+        }
+    }
+    KEEL_TRY_ASSIGN(CentfrqResult cf, centfrq(wname, 8, false, alloc));
+    const f64 num = cf.freq / delta;
+    Array<f64> out(alloc);
+    out.resize(scales.size());
+    for (usize i = 0u; i < scales.size(); ++i) {
+        out[i] = num / scales[i];
+    }
+    return out;
+}
+
 } // namespace stem::wavelet

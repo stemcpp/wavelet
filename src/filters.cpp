@@ -603,6 +603,17 @@ Result<FilterBank> lookup_filters(StringRef name, Allocator* alloc) {
     return ErrorCode::NotFound;
 }
 
+Result<Array<f64>> scaling_filter(StringRef name, Allocator* alloc) {
+    KEEL_TRY_ASSIGN(FilterBank fb, lookup_filters(name, alloc));
+    const usize n = fb.lo_r.size();
+    Array<f64> out(alloc);
+    out.resize(n);
+    for (usize k = 0u; k < n; ++k) {
+        out[k] = fb.lo_r[k] * kInvSqrt2;
+    }
+    return out;
+}
+
 Result<FilterBank> orthfilt(ArrayRef<f64> scaling_w, Allocator* alloc) {
     const usize n = scaling_w.size();
     if (n == 0) {

@@ -292,4 +292,174 @@ Error iswt_phase_step(ArrayRef<f64> ae, ArrayRef<f64> de, ArrayRef<f64> ao, Arra
     return Error::ok();
 }
 
+namespace {
+
+[[nodiscard]] f64 clamp_round(f64 v, f64 lo, f64 hi) noexcept {
+    const f64 r = keel::round(v);
+    if (r < lo) return lo;
+    if (r > hi) return hi;
+    return r;
+}
+
+[[nodiscard]] f64 quantize_iswt(f64 v, IswtQuantize quant) noexcept {
+    switch (quant) {
+        case IswtQuantize::F64: return v;
+        case IswtQuantize::F32: return as<f64>(as<f32>(v));
+        case IswtQuantize::I8:  return clamp_round(v, -128.0, 127.0);
+        case IswtQuantize::I16: return clamp_round(v, -32768.0, 32767.0);
+        case IswtQuantize::I32: return clamp_round(v, -2147483648.0, 2147483647.0);
+        case IswtQuantize::I64: return clamp_round(v, -9.2233720368547758e18, 9.2233720368547758e18);
+        case IswtQuantize::U8:  return clamp_round(v, 0.0, 255.0);
+        case IswtQuantize::U16: return clamp_round(v, 0.0, 65535.0);
+        case IswtQuantize::U32: return clamp_round(v, 0.0, 4294967295.0);
+        case IswtQuantize::U64: return clamp_round(v, 0.0, 1.8446744073709552e19);
+    }
+    return v;
+}
+
+Result<Array<f64>> iswt_phase_driver(ArrayRef<f64> a_init, MatRef<f64> d_mat, ArrayRef<f64> lo_r,
+                                     ArrayRef<f64> hi_r, IswtQuantize quant, Allocator* alloc) {
+    const usize lf = lo_r.size();
+    if (lf < 2u || (lf & 1u) != 0u || hi_r.size() != lf) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize n = a_init.size();
+    const usize h = d_mat.rows();
+    const usize levels = h;
+    if (d_mat.cols() != n) {
+        return ErrorCode::InvalidData;
+    }
+
+    Array<f64> a(alloc);
+    a.resize(n);
+    for (usize i = 0u; i < n; ++i) {
+        a[i] = quantize_iswt(a_init[i], quant);
+    }
+    if (n == 0u || levels == 0u) {
+        return a;
+    }
+
+    {
+        usize need = 1u;
+        for (usize k = 0u; k < levels; ++k) {
+            if (need > n / 2u) {
+                return ErrorCode::InvalidData;
+            }
+            need <<= 1u;
+        }
+    }
+
+    const usize ext = lf / 2u;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    const f64* dv = d_mat.data();
+
+    for (usize k = levels; k >= 1u; --k) {
+        const usize step = as<usize>(1) << (k - 1u);
+        for (usize first = 1u; first <= step; ++first) {
+            const usize lon = (n - first) / step + 1u;
+            const usize m_e = (lon + 1u) / 2u;
+            const usize m_o = lon / 2u;
+            if (ext > 2u * m_e || ext > 2u * m_o) {
+                return ErrorCode::OutOfRange;
+            }
+            Array<f64> ae(m_e, 0.0, scratch.allocator());
+            Array<f64> de(m_e, 0.0, scratch.allocator());
+            Array<f64> ao(m_o, 0.0, scratch.allocator());
+            Array<f64> doo(m_o, 0.0, scratch.allocator());
+            Array<f64> phase_out(lon, 0.0, scratch.allocator());
+            for (usize j = 0u; j < lon; ++j) {
+                const usize col = first - 1u + j * step;
+                const f64 dval = dv[col * h + (k - 1u)];
+                if ((j & 1u) == 0u) {
+                    ae[j / 2u] = a[col];
+                    de[j / 2u] = dval;
+                } else {
+                    ao[j / 2u] = a[col];
+                    doo[j / 2u] = dval;
+                }
+            }
+            KEEL_TRY(iswt_phase_step(ae.as_ref(), de.as_ref(), ao.as_ref(), doo.as_ref(),
+                                     lo_r, hi_r, phase_out.as_mut_ref(), scratch.allocator()));
+            for (usize j = 0u; j < lon; ++j) {
+                a[first - 1u + j * step] = quantize_iswt(phase_out[j], quant);
+            }
+        }
+    }
+    return a;
+}
+
+} // namespace
+
+Result<ModwtResult> swt_packed(ArrayRef<f64> x, i32 level, ArrayRef<f64> lo_d, ArrayRef<f64> hi_d,
+                               Allocator* alloc) {
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(SwtResult ad, swt_ad(x, level, lo_d, hi_d, scratch.allocator()));
+    const usize h = ad.levels;
+    const usize n = ad.length;
+    ModwtResult out(alloc);
+    out.levels = h;
+    out.length = n;
+    out.w.resize((h + 1u) * n);
+    for (usize c = 0u; c < n; ++c) {
+        for (usize r = 0u; r < h; ++r) {
+            out.w[c * (h + 1u) + r] = ad.swd[c * h + r];
+        }
+        out.w[c * (h + 1u) + h] = ad.swa[c * h + (h - 1u)];
+    }
+    return out;
+}
+
+Result<Array<f64>> iswt_swc(MatRef<f64> swc, ArrayRef<f64> lo_r, ArrayRef<f64> hi_r,
+                            IswtQuantize quant, Allocator* alloc) {
+    const usize lf = lo_r.size();
+    if (lf < 2u || (lf & 1u) != 0u || hi_r.size() != lf || swc.empty()) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize h = swc.rows();
+    const usize n = swc.cols();
+    if (h < 2u) {
+        Array<f64> out(alloc);
+        out.resize(n);
+        for (usize i = 0u; i < n; ++i) {
+            out[i] = quantize_iswt(swc.data()[i * h], quant);
+        }
+        return out;
+    }
+    const usize levels = h - 1u;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> a_init(n, 0.0, scratch.allocator());
+    const f64* sp = swc.data();
+    for (usize c = 0u; c < n; ++c) {
+        a_init[c] = sp[c * h + levels];
+    }
+    Array<f64> d_only(levels * n, 0.0, scratch.allocator());
+    for (usize c = 0u; c < n; ++c) {
+        for (usize r = 0u; r < levels; ++r) {
+            d_only[c * levels + r] = sp[c * h + r];
+        }
+    }
+    return iswt_phase_driver(a_init.as_ref(), MatRef<f64>(d_only.as_ref(), levels, n),
+                             lo_r, hi_r, quant, alloc);
+}
+
+Result<Array<f64>> iswt_ad(MatRef<f64> swa, MatRef<f64> swd, ArrayRef<f64> lo_r, ArrayRef<f64> hi_r,
+                           IswtQuantize quant, Allocator* alloc) {
+    const usize lf = lo_r.size();
+    if (lf < 2u || (lf & 1u) != 0u || hi_r.size() != lf || swa.empty()) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (swa.cols() != swd.cols()) {
+        return ErrorCode::InvalidData;
+    }
+    const usize a_h = swa.rows();
+    const usize n = swa.cols();
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> a_init(n, 0.0, scratch.allocator());
+    const f64* ap = swa.data();
+    for (usize c = 0u; c < n; ++c) {
+        a_init[c] = ap[c * a_h + (a_h - 1u)];
+    }
+    return iswt_phase_driver(a_init.as_ref(), swd, lo_r, hi_r, quant, alloc);
+}
+
 } // namespace stem::wavelet

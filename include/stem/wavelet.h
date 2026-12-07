@@ -47,6 +47,9 @@ struct FilterBank {
 /// Look up a built-in orthogonal or biorthogonal wavelet filter bank by name.
 [[nodiscard]] Result<FilterBank> lookup_filters(StringRef name, Allocator* alloc = nullptr);
 
+/// Extract unit-summed scaling filter (`lo_r / sqrt(2)`) for a named wavelet.
+[[nodiscard]] Result<Array<f64>> scaling_filter(StringRef name, Allocator* alloc = nullptr);
+
 /// Construct an orthogonal filter quadruple [Lo_D, Hi_D, Lo_R, Hi_R] from a
 /// non-empty scaling filter `scaling_w` with finite non-zero sum.
 [[nodiscard]] Result<FilterBank> orthfilt(ArrayRef<f64> scaling_w, Allocator* alloc = nullptr);
@@ -138,10 +141,27 @@ struct Idwt2Result {
     [[nodiscard]] MatRef<f64> view() const noexcept KEEL_LIFETIMEBOUND { return MatRef<f64>(out.as_ref(), rows, cols); }
 };
 
+template <typename T>
+struct Mat2DResult {
+    Array<T> data; // rows x cols column-major
+    usize rows = 0;
+    usize cols = 0;
+
+    Mat2DResult() noexcept = default;
+    explicit Mat2DResult(Allocator* alloc) noexcept : data(alloc) {}
+    Mat2DResult(Array<T> data_in, usize r_in, usize c_in) noexcept
+        : data(keel::move(data_in)), rows(r_in), cols(c_in) {}
+};
+
 [[nodiscard]] Result<Idwt2Result> idwt2(MatRef<f64> ca, MatRef<f64> ch, MatRef<f64> cv,
                                         MatRef<f64> cd, const FilterBank& fb,
                                         i64 target_rows = -1, i64 target_cols = -1,
                                         Allocator* alloc = nullptr);
+
+[[nodiscard]] Result<Mat2DResult<c64>> idwt2(MatRef<c64> ca, MatRef<c64> ch, MatRef<c64> cv,
+                                             MatRef<c64> cd, const FilterBank& fb,
+                                             i64 target_rows = -1, i64 target_cols = -1,
+                                             Allocator* alloc = nullptr);
 
 // ============================================================================
 // Undecimated Transforms: SWT & MODWT (column-major)
@@ -168,11 +188,43 @@ struct SwtResult {
 [[nodiscard]] Result<SwtResult> swt_ad(ArrayRef<f64> x, i32 level, ArrayRef<f64> lo_d,
                                        ArrayRef<f64> hi_d, Allocator* alloc = nullptr);
 
+struct ModwtResult;
+
+/// Stationary wavelet transform packed as `(level + 1) x N` column-major matrix
+/// (rows `0..level-1` = details, row `level` = coarsest approximation).
+[[nodiscard]] Result<ModwtResult> swt_packed(ArrayRef<f64> x, i32 level, ArrayRef<f64> lo_d,
+                                             ArrayRef<f64> hi_d, Allocator* alloc = nullptr);
+
+enum class IswtQuantize : u8 {
+    F64 = 0,
+    F32,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+};
+
 /// Single-phase inverse SWT reconstruction kernel (`out.size() == ae.size() + ao.size()`).
 /// Reconstructs one coarsest->finest phase from even `(ae, de)` and odd `(ao, doo)` sub-phases.
 [[nodiscard]] Error iswt_phase_step(ArrayRef<f64> ae, ArrayRef<f64> de, ArrayRef<f64> ao,
                                     ArrayRef<f64> doo, ArrayRef<f64> lo_r, ArrayRef<f64> hi_r,
                                     MutArrayRef<f64> out, Allocator* alloc = nullptr);
+
+/// Inverse stationary wavelet transform from packed `(level + 1) x N` matrix `swc`.
+[[nodiscard]] Result<Array<f64>> iswt_swc(MatRef<f64> swc, ArrayRef<f64> lo_r,
+                                          ArrayRef<f64> hi_r,
+                                          IswtQuantize quant = IswtQuantize::F64,
+                                          Allocator* alloc = nullptr);
+
+/// Inverse stationary wavelet transform from `(swa, swd)` matrices.
+[[nodiscard]] Result<Array<f64>> iswt_ad(MatRef<f64> swa, MatRef<f64> swd, ArrayRef<f64> lo_r,
+                                         ArrayRef<f64> hi_r,
+                                         IswtQuantize quant = IswtQuantize::F64,
+                                         Allocator* alloc = nullptr);
 
 struct ModwtResult {
     Array<f64> w; ///< Column-major ((levels + 1) x length)
@@ -202,9 +254,21 @@ struct ModwtResult {
 
 [[nodiscard]] Error threshold_soft(ArrayRef<f64> x, f64 t, MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error threshold_hard(ArrayRef<f64> x, f64 t, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error threshold_real(ArrayRef<f64> x, ArrayRef<f64> t, bool hard,
+                                   MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error threshold_complex(ArrayRef<c64> x, ArrayRef<f64> t, bool hard,
+                                      MutArrayRef<c64> out) noexcept;
+
+/// Median of |x| (`0.0` for empty input; returns `InvalidArgument` on NaN).
+[[nodiscard]] Result<f64> median_abs(ArrayRef<f64> x, Allocator* alloc = nullptr);
 
 /// Robust noise standard deviation estimate: median(|detail|) / 0.6745.
 [[nodiscard]] Result<f64> noise_sigma_mad(ArrayRef<f64> detail, Allocator* alloc = nullptr);
+
+/// Noise standard deviation estimates across 1-based detail levels of `(c, l)`.
+[[nodiscard]] Result<Array<f64>> wnoisest_levels(ArrayRef<f64> c, ArrayRef<usize> l,
+                                                 ArrayRef<f64> levels_1based,
+                                                 Allocator* alloc = nullptr);
 
 /// Universal-threshold (VisuShrink) soft-thresholding 1D wavelet denoiser.
 [[nodiscard]] Result<Array<f64>> denoise_visushrink(ArrayRef<f64> x, i32 level,
@@ -279,6 +343,115 @@ struct Wavedec2Result {
 [[nodiscard]] Result<Idwt2Result> detcoef2(ArrayRef<f64> c, ArrayRef<usize> s_rows,
                                            ArrayRef<usize> s_cols, Detail2D kind, i32 level,
                                            Allocator* alloc = nullptr);
+
+struct Bookkeeping2D {
+    Array<usize> rows;
+    Array<usize> cols;
+
+    Bookkeeping2D() noexcept = default;
+    explicit Bookkeeping2D(Allocator* alloc) noexcept : rows(alloc), cols(alloc) {}
+};
+
+[[nodiscard]] Result<Array<usize>> parse_bookkeeping_1d(ArrayRef<f64> l_raw,
+                                                        Allocator* alloc = nullptr);
+[[nodiscard]] usize bookkeeping_1d_needed(ArrayRef<usize> l) noexcept;
+[[nodiscard]] Result<Bookkeeping2D> parse_bookkeeping_2d(MatRef<f64> s_raw,
+                                                         Allocator* alloc = nullptr);
+[[nodiscard]] Error pack_bookkeeping_2d(ArrayRef<usize> s_rows, ArrayRef<usize> s_cols,
+                                        MutMatRef<f64> s_out) noexcept;
+
+struct SubbandSlice2D {
+    usize offset = 0u;
+    usize rows = 0u;
+    usize cols = 0u;
+};
+
+/// Compute 0-based flat offset and 2D dimensions for 1-based `level` (`1 .. n_max`).
+[[nodiscard]] Result<SubbandSlice2D> detcoef2_slice(ArrayRef<usize> s_rows,
+                                                    ArrayRef<usize> s_cols,
+                                                    Detail2D kind,
+                                                    i32 level_1based) noexcept;
+
+struct HaartPyramidReal {
+    Array<f64> a;
+    Array<Array<f64>> details;
+    Array<usize> detail_rows;
+    usize a_rows = 0u;
+    usize cols = 0u;
+
+    HaartPyramidReal() noexcept = default;
+    explicit HaartPyramidReal(Allocator* alloc) noexcept
+        : a(alloc), details(alloc), detail_rows(alloc) {}
+};
+
+struct HaartPyramidCplx {
+    Array<c64> a;
+    Array<Array<c64>> details;
+    Array<usize> detail_rows;
+    usize a_rows = 0u;
+    usize cols = 0u;
+
+    HaartPyramidCplx() noexcept = default;
+    explicit HaartPyramidCplx(Allocator* alloc) noexcept
+        : a(alloc), details(alloc), detail_rows(alloc) {}
+};
+
+[[nodiscard]] Result<HaartPyramidReal> haart_pyramid(MatRef<f64> x, i32 level,
+                                                     bool integer_lifting,
+                                                     Allocator* alloc = nullptr);
+[[nodiscard]] Result<HaartPyramidCplx> haart_pyramid(MatRef<c64> x, i32 level,
+                                                     Allocator* alloc = nullptr);
+[[nodiscard]] Result<Mat2DResult<f64>> ihaart_pyramid(MatRef<f64> a,
+                                                      ArrayRef<MatRef<f64>> details,
+                                                      i32 zero_levels,
+                                                      bool integer_lifting,
+                                                      Allocator* alloc = nullptr);
+[[nodiscard]] Result<Mat2DResult<c64>> ihaart_pyramid(MatRef<c64> a,
+                                                      ArrayRef<MatRef<f64>> details,
+                                                      i32 zero_levels,
+                                                      Allocator* alloc = nullptr);
+
+struct WpTree {
+    i32 depth = 0;
+    Array<Array<f64>> nodes;
+    Array<u8> has_node;
+    Array<f64> is_leaf;
+    Array<f64> entropy;
+
+    WpTree() noexcept = default;
+    explicit WpTree(Allocator* alloc) noexcept
+        : nodes(alloc), has_node(alloc), is_leaf(alloc), entropy(alloc) {}
+};
+
+[[nodiscard]] Result<WpTree> wpdec_tree(ArrayRef<f64> x, i32 depth, const FilterBank& fb,
+                                        EntropyKind ent_kind, f64 ent_param,
+                                        Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<f64>> wprec_tree(const WpTree& tree, const FilterBank& fb,
+                                            Allocator* alloc = nullptr);
+
+struct WpspltTreeResult {
+    WpTree tree;
+    Array<f64> ca;
+    Array<f64> cd;
+
+    WpspltTreeResult() noexcept = default;
+    explicit WpspltTreeResult(Allocator* alloc) noexcept : tree(alloc), ca(alloc), cd(alloc) {}
+};
+
+[[nodiscard]] Result<WpspltTreeResult> wpsplt_tree(const WpTree& tree, usize node_idx,
+                                                   const FilterBank& fb, EntropyKind ent_kind,
+                                                   f64 ent_param, Allocator* alloc = nullptr);
+
+struct BestTreeResult {
+    WpTree tree;
+    Array<f64> active_entropy;
+
+    BestTreeResult() noexcept = default;
+    explicit BestTreeResult(Allocator* alloc) noexcept : tree(alloc), active_entropy(alloc) {}
+};
+
+[[nodiscard]] Result<BestTreeResult> besttree_prune(const WpTree& tree,
+                                                    Allocator* alloc = nullptr);
 
 /// Largest k such that 2^k divides `n`.
 [[nodiscard]] i32 haar_max_level(usize n) noexcept;
@@ -368,6 +541,10 @@ struct CentfrqResult {
 [[nodiscard]] Result<CentfrqResult> centfrq(StringRef name, i32 iter = 8, bool with_recfreq = false,
                                             Allocator* alloc = nullptr);
 
+[[nodiscard]] bool all_finite(ArrayRef<f64> x) noexcept;
+[[nodiscard]] Result<Array<f64>> scal2frq(ArrayRef<f64> scales, StringRef wname, f64 delta,
+                                          Allocator* alloc = nullptr);
+
 enum class CwtWavelet : u8 {
     Morse = 0,
     Amor,
@@ -430,18 +607,6 @@ enum class ExtendSide : u8 {
                                             ExtendMode mode, Allocator* alloc = nullptr);
 [[nodiscard]] Result<Array<c64>> wextend_1d(ArrayRef<c64> x, i64 lf, ExtendSide side,
                                             ExtendMode mode, Allocator* alloc = nullptr);
-
-template <typename T>
-struct Mat2DResult {
-    Array<T> data; // rows x cols column-major
-    usize rows = 0;
-    usize cols = 0;
-
-    Mat2DResult() noexcept = default;
-    explicit Mat2DResult(Allocator* alloc) noexcept : data(alloc) {}
-    Mat2DResult(Array<T> data_in, usize r_in, usize c_in) noexcept
-        : data(keel::move(data_in)), rows(r_in), cols(c_in) {}
-};
 
 [[nodiscard]] Result<Mat2DResult<f64>> wextend_2d(MatRef<f64> x, i64 lf_rows, i64 lf_cols,
                                                   bool ext_rows, bool ext_cols,

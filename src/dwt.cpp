@@ -466,4 +466,64 @@ Result<Idwt2Result> idwt2(MatRef<f64> ca, MatRef<f64> ch, MatRef<f64> cv, MatRef
     return res;
 }
 
+Result<Mat2DResult<c64>> idwt2(MatRef<c64> ca, MatRef<c64> ch, MatRef<c64> cv, MatRef<c64> cd,
+                               const FilterBank& fb, i64 target_rows, i64 target_cols,
+                               Allocator* alloc) {
+    if (ca.empty() || ch.rows() != ca.rows() || ch.cols() != ca.cols() ||
+        cv.rows() != ca.rows() || cv.cols() != ca.cols() ||
+        cd.rows() != ca.rows() || cd.cols() != ca.cols()) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize rows = ca.rows();
+    const usize cols = ca.cols();
+    usize n_band = 0u;
+    if (mul_overflow(rows, cols, n_band)) {
+        return ErrorCode::Overflow;
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> r_ca(n_band, 0.0, scratch.allocator());
+    Array<f64> r_ch(n_band, 0.0, scratch.allocator());
+    Array<f64> r_cv(n_band, 0.0, scratch.allocator());
+    Array<f64> r_cd(n_band, 0.0, scratch.allocator());
+    Array<f64> i_ca(n_band, 0.0, scratch.allocator());
+    Array<f64> i_ch(n_band, 0.0, scratch.allocator());
+    Array<f64> i_cv(n_band, 0.0, scratch.allocator());
+    Array<f64> i_cd(n_band, 0.0, scratch.allocator());
+
+    const c64* pa = ca.data();
+    const c64* ph = ch.data();
+    const c64* pv = cv.data();
+    const c64* pd = cd.data();
+    for (usize i = 0u; i < n_band; ++i) {
+        r_ca[i] = pa[i].real(); i_ca[i] = pa[i].imag();
+        r_ch[i] = ph[i].real(); i_ch[i] = ph[i].imag();
+        r_cv[i] = pv[i].real(); i_cv[i] = pv[i].imag();
+        r_cd[i] = pd[i].real(); i_cd[i] = pd[i].imag();
+    }
+
+    KEEL_TRY_ASSIGN(Idwt2Result re,
+                    idwt2(MatRef<f64>(r_ca.as_ref(), rows, cols),
+                          MatRef<f64>(r_ch.as_ref(), rows, cols),
+                          MatRef<f64>(r_cv.as_ref(), rows, cols),
+                          MatRef<f64>(r_cd.as_ref(), rows, cols),
+                          fb, target_rows, target_cols, scratch.allocator()));
+    KEEL_TRY_ASSIGN(Idwt2Result im,
+                    idwt2(MatRef<f64>(i_ca.as_ref(), rows, cols),
+                          MatRef<f64>(i_ch.as_ref(), rows, cols),
+                          MatRef<f64>(i_cv.as_ref(), rows, cols),
+                          MatRef<f64>(i_cd.as_ref(), rows, cols),
+                          fb, target_rows, target_cols, scratch.allocator()));
+
+    const usize total = re.out.size();
+    Mat2DResult<c64> out(alloc);
+    out.rows = re.rows;
+    out.cols = re.cols;
+    out.data.resize(total);
+    for (usize i = 0u; i < total; ++i) {
+        out.data[i] = c64(re.out[i], im.out[i]);
+    }
+    return out;
+}
+
 } // namespace stem::wavelet

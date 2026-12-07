@@ -73,23 +73,93 @@ Error threshold_hard(ArrayRef<f64> x, f64 t, MutArrayRef<f64> out) noexcept {
     return Error::ok();
 }
 
+Error threshold_real(ArrayRef<f64> x, ArrayRef<f64> t, bool hard, MutArrayRef<f64> out) noexcept {
+    const usize n = x.size();
+    if (out.size() < n || (t.size() != 1u && t.size() != n)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (n == 0u) return Error::ok();
+    if (t.size() == 1u) {
+        return hard ? threshold_hard(x, t[0], out) : threshold_soft(x, t[0], out);
+    }
+    for (usize i = 0u; i < n; ++i) {
+        const f64 xi = x[i];
+        const f64 ti = t[i];
+        if (hard) {
+            out[i] = (is_nan(xi) || is_nan(ti)) ? kNaN : ((keel::abs(xi) > ti) ? xi : 0.0);
+        } else {
+            out[i] = soft_scalar(xi, ti);
+        }
+    }
+    return Error::ok();
+}
+
+Error threshold_complex(ArrayRef<c64> x, ArrayRef<f64> t, bool hard, MutArrayRef<c64> out) noexcept {
+    const usize n = x.size();
+    if (out.size() < n || (t.size() != 1u && t.size() != n)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const bool scalar_t = (t.size() == 1u);
+    for (usize i = 0u; i < n; ++i) {
+        const c64 z = x[i];
+        const f64 ti = scalar_t ? t[0] : t[i];
+        const f64 az = keel::hypot(z.real(), z.imag());
+        if (hard) {
+            out[i] = (az > ti) ? z : c64(0.0, 0.0);
+        } else {
+            const f64 mag = az - ti;
+            out[i] = (mag > 0.0 && az > 0.0) ? (z * (mag / az)) : c64(0.0, 0.0);
+        }
+    }
+    return Error::ok();
+}
+
+Result<f64> median_abs(ArrayRef<f64> x, Allocator* alloc) {
+    const usize n = x.size();
+    if (n == 0u) return 0.0;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> tmp(scratch.allocator());
+    tmp.resize(n);
+    for (usize i = 0u; i < n; ++i) {
+        if (is_nan(x[i])) return ErrorCode::InvalidArgument;
+        tmp[i] = keel::abs(x[i]);
+    }
+    sort_f64(tmp.data(), n);
+    return ((n & 1u) == 1u) ? tmp[n / 2u] : (0.5 * tmp[n / 2u - 1u] + 0.5 * tmp[n / 2u]);
+}
+
 Result<f64> noise_sigma_mad(ArrayRef<f64> detail, Allocator* alloc) {
     const usize n = detail.size();
     if (n == 0) {
         return ErrorCode::InvalidArgument;
     }
+    KEEL_TRY_ASSIGN(f64 med, median_abs(detail, alloc));
+    return med / 0.6745;
+}
+
+Result<Array<f64>> wnoisest_levels(ArrayRef<f64> c, ArrayRef<usize> l, ArrayRef<f64> levels_1based,
+                                   Allocator* alloc) {
+    if (l.size() < 3u || l.size() > as<usize>(Limits<i32>::kMax)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const i32 n_max = as<i32>(l.size()) - 2;
+    const usize k = levels_1based.size();
+    Array<f64> out(alloc);
+    out.resize(k);
+    if (k == 0u) return out;
+
     ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<f64> tmp(scratch.allocator());
-    tmp.resize(n);
-    for (usize i = 0; i < n; ++i) {
-        if (is_nan(detail[i])) {
+    for (usize i = 0u; i < k; ++i) {
+        const f64 lf = levels_1based[i];
+        if (!keel::is_finite(lf) || lf < 1.0 || keel::floor(lf) != lf || lf > as<f64>(n_max)) {
             return ErrorCode::InvalidArgument;
         }
-        tmp[i] = keel::abs(detail[i]);
+        const i32 lev0 = as<i32>(lf) - 1;
+        KEEL_TRY_ASSIGN(Array<f64> cd, detcoef(c, l, lev0, scratch.allocator()));
+        auto sig = noise_sigma_mad(cd.as_ref(), scratch.allocator());
+        out[i] = sig.is_ok() ? sig.value() : 0.0;
     }
-    sort_f64(tmp.data(), n);
-    const f64 med = ((n & 1u) == 1u) ? tmp[n / 2] : (0.5 * tmp[n / 2 - 1] + 0.5 * tmp[n / 2]);
-    return med / 0.6745;
+    return out;
 }
 
 Result<Array<f64>> denoise_visushrink(ArrayRef<f64> x, i32 level, const FilterBank& fb,

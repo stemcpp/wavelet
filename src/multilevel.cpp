@@ -1,5 +1,6 @@
 #include "stem/wavelet.h"
 
+#include "keel/algo.h"
 #include "keel/arena.h"
 #include "keel/math.h"
 
@@ -719,6 +720,475 @@ Error dyadup_2d(MatRef<f64> x, bool pad_ends, DyadAxis axis, MutMatRef<f64> out)
         }
     }
     return Error::ok();
+}
+
+Result<Array<usize>> parse_bookkeeping_1d(ArrayRef<f64> l_raw, Allocator* alloc) {
+    const usize n = l_raw.size();
+    Array<usize> out(alloc);
+    out.resize(n);
+    for (usize i = 0u; i < n; ++i) {
+        const f64 v = l_raw[i];
+        if (!keel::is_finite(v) || v < 0.0 || keel::floor(v) != v || v > 9007199254740992.0) {
+            return ErrorCode::InvalidArgument;
+        }
+        out[i] = as<usize>(v);
+    }
+    return out;
+}
+
+usize bookkeeping_1d_needed(ArrayRef<usize> l) noexcept {
+    if (l.size() < 2u) return 0u;
+    usize sum = 0u;
+    const usize limit = l.size() - 1u;
+    for (usize i = 0u; i < limit; ++i) {
+        sum += l[i];
+    }
+    return sum;
+}
+
+Result<Bookkeeping2D> parse_bookkeeping_2d(MatRef<f64> s_raw, Allocator* alloc) {
+    const usize r = s_raw.rows();
+    if (s_raw.cols() != 2u || r < 3u) {
+        return ErrorCode::InvalidArgument;
+    }
+    Bookkeeping2D out(alloc);
+    out.rows.resize(r);
+    out.cols.resize(r);
+    const f64* p = s_raw.data();
+    for (usize i = 0u; i < r; ++i) {
+        const f64 rv = p[i];
+        const f64 cv = p[r + i];
+        if (!keel::is_finite(rv) || rv < 0.0 || keel::floor(rv) != rv || rv > 9007199254740992.0 ||
+            !keel::is_finite(cv) || cv < 0.0 || keel::floor(cv) != cv || cv > 9007199254740992.0) {
+            return ErrorCode::InvalidArgument;
+        }
+        out.rows[i] = as<usize>(rv);
+        out.cols[i] = as<usize>(cv);
+    }
+    return out;
+}
+
+Error pack_bookkeeping_2d(ArrayRef<usize> s_rows, ArrayRef<usize> s_cols, MutMatRef<f64> s_out) noexcept {
+    const usize r = s_rows.size();
+    if (s_cols.size() != r || s_out.rows() != r || s_out.cols() != 2u) {
+        return ErrorCode::InvalidArgument;
+    }
+    f64* p = s_out.data();
+    for (usize i = 0u; i < r; ++i) {
+        p[i] = as<f64>(s_rows[i]);
+        p[r + i] = as<f64>(s_cols[i]);
+    }
+    return Error::ok();
+}
+
+Result<SubbandSlice2D> detcoef2_slice(ArrayRef<usize> s_rows, ArrayRef<usize> s_cols,
+                                      Detail2D kind, i32 level_1based) noexcept {
+    const usize kind_idx = as<usize>(kind);
+    if (kind_idx > 2u || s_rows.size() < 3u || s_cols.size() != s_rows.size() ||
+        s_rows.size() > as<usize>(Limits<i32>::kMax)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const i32 n_max = as<i32>(s_rows.size()) - 2;
+    if (level_1based < 1 || level_1based > n_max) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    usize off = 0u;
+    if (mul_overflow(s_rows[0], s_cols[0], off)) {
+        return ErrorCode::Overflow;
+    }
+    for (i32 lev = n_max; lev > level_1based; --lev) {
+        const usize idx = as<usize>(n_max - lev + 1);
+        usize bn = 0u;
+        usize three_bn = 0u;
+        if (mul_overflow(s_rows[idx], s_cols[idx], bn) ||
+            mul_overflow(as<usize>(3), bn, three_bn) || three_bn > Limits<usize>::kMax - off) {
+            return ErrorCode::Overflow;
+        }
+        off += three_bn;
+    }
+
+    const usize idx = as<usize>(n_max - level_1based + 1);
+    const usize dr = s_rows[idx];
+    const usize dc = s_cols[idx];
+    usize dn = 0u;
+    usize kind_off = 0u;
+    if (mul_overflow(dr, dc, dn) || mul_overflow(kind_idx, dn, kind_off) ||
+        kind_off > Limits<usize>::kMax - off) {
+        return ErrorCode::Overflow;
+    }
+    off += kind_off;
+    return SubbandSlice2D{off, dr, dc};
+}
+
+Result<HaartPyramidReal> haart_pyramid(MatRef<f64> x, i32 level, bool integer_lifting,
+                                     Allocator* alloc) {
+    if (x.empty() || level < 0) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize rows = x.rows();
+    const usize cols = x.cols();
+    if (rows < 2u || (rows & 1u) != 0u) {
+        return ErrorCode::InvalidArgument;
+    }
+    const i32 max_lev = haar_max_level(rows);
+    const i32 lev = (level == 0) ? max_lev : level;
+    if (lev < 1 || lev > max_lev) {
+        return ErrorCode::OutOfRange;
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    usize cur_len = rows;
+    Array<f64> cur(rows * cols, 0.0, scratch.allocator());
+    keel::copy_n(x.data(), rows * cols, cur.data());
+
+    HaartPyramidReal out(alloc);
+    out.cols = cols;
+    out.details.reserve(as<usize>(lev));
+    out.detail_rows.reserve(as<usize>(lev));
+
+    for (i32 k = 0; k < lev; ++k) {
+        const usize h = cur_len / 2u;
+        const bool is_last = (k + 1 == lev);
+        Array<f64> a_next(h * cols, 0.0, is_last ? alloc : scratch.allocator());
+        Array<f64> d_next(h * cols, 0.0, alloc);
+        for (usize c = 0u; c < cols; ++c) {
+            KEEL_TRY(haar_step(ArrayRef<f64>(cur.data() + c * cur_len, cur_len), integer_lifting,
+                               MutArrayRef<f64>(a_next.data() + c * h, h),
+                               MutArrayRef<f64>(d_next.data() + c * h, h)));
+        }
+        out.detail_rows.push_back(h);
+        out.details.push_back(move(d_next));
+        cur = move(a_next);
+        cur_len = h;
+    }
+    out.a_rows = cur_len;
+    out.a = move(cur);
+    return out;
+}
+
+Result<HaartPyramidCplx> haart_pyramid(MatRef<c64> x, i32 level, Allocator* alloc) {
+    if (x.empty() || level < 0) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize rows = x.rows();
+    const usize cols = x.cols();
+    if (rows < 2u || (rows & 1u) != 0u) {
+        return ErrorCode::InvalidArgument;
+    }
+    const i32 max_lev = haar_max_level(rows);
+    const i32 lev = (level == 0) ? max_lev : level;
+    if (lev < 1 || lev > max_lev) {
+        return ErrorCode::OutOfRange;
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    usize cur_len = rows;
+    Array<c64> cur(rows * cols, c64(0.0, 0.0), scratch.allocator());
+    keel::copy_n(x.data(), rows * cols, cur.data());
+
+    HaartPyramidCplx out(alloc);
+    out.cols = cols;
+    out.details.reserve(as<usize>(lev));
+    out.detail_rows.reserve(as<usize>(lev));
+
+    for (i32 k = 0; k < lev; ++k) {
+        const usize h = cur_len / 2u;
+        const bool is_last = (k + 1 == lev);
+        Array<c64> a_next(h * cols, c64(0.0, 0.0), is_last ? alloc : scratch.allocator());
+        Array<c64> d_next(h * cols, c64(0.0, 0.0), alloc);
+        for (usize c = 0u; c < cols; ++c) {
+            KEEL_TRY(haar_step(ArrayRef<c64>(cur.data() + c * cur_len, cur_len),
+                               MutArrayRef<c64>(a_next.data() + c * h, h),
+                               MutArrayRef<c64>(d_next.data() + c * h, h)));
+        }
+        out.detail_rows.push_back(h);
+        out.details.push_back(move(d_next));
+        cur = move(a_next);
+        cur_len = h;
+    }
+    out.a_rows = cur_len;
+    out.a = move(cur);
+    return out;
+}
+
+Result<Mat2DResult<f64>> ihaart_pyramid(MatRef<f64> a, ArrayRef<MatRef<f64>> details,
+                                        i32 zero_levels, bool integer_lifting,
+                                        Allocator* alloc) {
+    if (a.empty() || details.empty() || zero_levels < 0 ||
+        zero_levels >= as<i32>(details.size())) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize ncols = a.cols();
+    usize cur_len = a.rows();
+    const usize n_levels = details.size();
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> cur(cur_len * ncols, 0.0, scratch.allocator());
+    keel::copy_n(a.data(), cur_len * ncols, cur.data());
+
+    for (usize l_rev = n_levels; l_rev >= 1u; --l_rev) {
+        const usize idx = l_rev - 1u;
+        const MatRef<f64> det = details[idx];
+        if (det.empty() || det.rows() != cur_len || det.cols() != ncols) {
+            return ErrorCode::InvalidData;
+        }
+        const bool zero = (idx < as<usize>(zero_levels));
+        Array<f64> zero_buf(zero ? cur_len : 0u, 0.0, scratch.allocator());
+        const usize out_len = cur_len * 2u;
+        const bool is_last = (l_rev == 1u);
+        Array<f64> next_a(out_len * ncols, 0.0, is_last ? alloc : scratch.allocator());
+        for (usize c = 0u; c < ncols; ++c) {
+            const ArrayRef<f64> d_col = zero
+                ? zero_buf.as_ref()
+                : ArrayRef<f64>(det.data() + c * cur_len, cur_len);
+            KEEL_TRY(ihaar_step(ArrayRef<f64>(cur.data() + c * cur_len, cur_len), d_col,
+                                integer_lifting,
+                                MutArrayRef<f64>(next_a.data() + c * out_len, out_len)));
+        }
+        cur = move(next_a);
+        cur_len = out_len;
+    }
+
+    return Mat2DResult<f64>(move(cur), cur_len, ncols);
+}
+
+Result<Mat2DResult<c64>> ihaart_pyramid(MatRef<c64> a, ArrayRef<MatRef<f64>> details,
+                                        i32 zero_levels, Allocator* alloc) {
+    if (a.empty() || details.empty() || zero_levels < 0 ||
+        zero_levels >= as<i32>(details.size())) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize ncols = a.cols();
+    usize cur_len = a.rows();
+    const usize n_levels = details.size();
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<c64> cur(cur_len * ncols, c64(0.0, 0.0), scratch.allocator());
+    keel::copy_n(a.data(), cur_len * ncols, cur.data());
+
+    for (usize l_rev = n_levels; l_rev >= 1u; --l_rev) {
+        const usize idx = l_rev - 1u;
+        const MatRef<f64> det = details[idx];
+        if (det.empty() || det.rows() != cur_len || det.cols() != ncols) {
+            return ErrorCode::InvalidData;
+        }
+        const bool zero = (idx < as<usize>(zero_levels));
+        Array<c64> d_col(cur_len, c64(0.0, 0.0), scratch.allocator());
+        const usize out_len = cur_len * 2u;
+        const bool is_last = (l_rev == 1u);
+        Array<c64> next_a(out_len * ncols, c64(0.0, 0.0), is_last ? alloc : scratch.allocator());
+        for (usize c = 0u; c < ncols; ++c) {
+            if (!zero) {
+                for (usize r = 0u; r < cur_len; ++r) {
+                    d_col[r] = c64(det.data()[c * cur_len + r], 0.0);
+                }
+            }
+            KEEL_TRY(ihaar_step(ArrayRef<c64>(cur.data() + c * cur_len, cur_len), d_col.as_ref(),
+                                MutArrayRef<c64>(next_a.data() + c * out_len, out_len)));
+        }
+        cur = move(next_a);
+        cur_len = out_len;
+    }
+
+    return Mat2DResult<c64>(move(cur), cur_len, ncols);
+}
+
+Result<WpTree> wpdec_tree(ArrayRef<f64> x, i32 depth, const FilterBank& fb, EntropyKind ent_kind,
+                          f64 ent_param, Allocator* alloc) {
+    if (x.empty() || depth < 1 || depth > 20 || fb.lo_d.size() < 2u ||
+        fb.hi_d.size() != fb.lo_d.size()) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize total_nodes = (as<usize>(1) << (depth + 1)) - 1u;
+    const usize first_leaf = (as<usize>(1) << depth) - 1u;
+
+    WpTree t(alloc);
+    t.depth = depth;
+    t.nodes.resize(total_nodes);
+    t.has_node.assign(total_nodes, as<u8>(0u));
+    t.is_leaf.assign(total_nodes, 0.0);
+    t.entropy.assign(total_nodes, 0.0);
+
+    t.nodes[0].assign(x);
+    t.has_node[0] = as<u8>(1u);
+    t.entropy[0] = entropy(x, ent_kind, ent_param);
+
+    for (usize k = 0u; k < first_leaf; ++k) {
+        KEEL_TRY_ASSIGN(Dwt1Result d, dwt(t.nodes[k].as_ref(), fb.lo_d.as_ref(),
+                                          fb.hi_d.as_ref(), alloc));
+        const usize left = 2u * k + 1u;
+        const usize right = 2u * k + 2u;
+        t.nodes[left] = move(d.ca);
+        t.nodes[right] = move(d.cd);
+        t.has_node[left] = as<u8>(1u);
+        t.has_node[right] = as<u8>(1u);
+        t.entropy[left] = entropy(t.nodes[left].as_ref(), ent_kind, ent_param);
+        t.entropy[right] = entropy(t.nodes[right].as_ref(), ent_kind, ent_param);
+    }
+    for (usize k = first_leaf; k < total_nodes; ++k) {
+        t.is_leaf[k] = 1.0;
+    }
+    return t;
+}
+
+Result<Array<f64>> wprec_tree(const WpTree& tree, const FilterBank& fb, Allocator* alloc) {
+    const usize num_nodes = tree.nodes.size();
+    if (num_nodes == 0u || tree.has_node.size() != num_nodes ||
+        tree.is_leaf.size() != num_nodes || fb.lo_r.size() < 2u ||
+        fb.hi_r.size() != fb.lo_r.size()) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<Array<f64>> rec(scratch.allocator());
+    Array<u8> has_rec(num_nodes, as<u8>(0u), scratch.allocator());
+    rec.resize(num_nodes);
+    for (usize k = 0u; k < num_nodes; ++k) {
+        if (tree.has_node[k] != 0u) {
+            rec[k].assign(tree.nodes[k].as_ref());
+            has_rec[k] = as<u8>(1u);
+        }
+    }
+
+    for (usize k = num_nodes; k-- > 0u;) {
+        if (has_rec[k] == 0u || tree.is_leaf[k] != 0.0) {
+            continue;
+        }
+        const usize left = 2u * k + 1u;
+        const usize right = 2u * k + 2u;
+        if (left < num_nodes && right < num_nodes && has_rec[left] != 0u &&
+            has_rec[right] != 0u) {
+            const i64 tgt_len = as<i64>(rec[k].size());
+            Allocator* step_alloc = (k == 0u) ? alloc : scratch.allocator();
+            KEEL_TRY_ASSIGN(rec[k], idwt(rec[left].as_ref(), rec[right].as_ref(),
+                                         fb.lo_r.as_ref(), fb.hi_r.as_ref(), tgt_len,
+                                         step_alloc));
+        }
+    }
+    if (has_rec[0] == 0u) {
+        return ErrorCode::InvalidArgument;
+    }
+    Array<f64> out(alloc);
+    out.assign(rec[0].as_ref());
+    return out;
+}
+
+Result<WpspltTreeResult> wpsplt_tree(const WpTree& tree, usize node_idx, const FilterBank& fb,
+                                     EntropyKind ent_kind, f64 ent_param, Allocator* alloc) {
+    const usize old_total = tree.nodes.size();
+    if (node_idx >= old_total || tree.has_node.size() != old_total ||
+        tree.is_leaf.size() != old_total || tree.entropy.size() != old_total ||
+        tree.has_node[node_idx] == 0u) {
+        return ErrorCode::NotFound;
+    }
+    if (tree.is_leaf[node_idx] == 0.0) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    const usize left = 2u * node_idx + 1u;
+    const usize right = 2u * node_idx + 2u;
+    i32 depth = tree.depth;
+    usize new_total = old_total;
+    while (right >= new_total) {
+        if (depth >= 20) return ErrorCode::Overflow;
+        ++depth;
+        new_total = (as<usize>(1) << (depth + 1)) - 1u;
+    }
+
+    WpspltTreeResult res(alloc);
+    res.tree.depth = depth;
+    res.tree.nodes.resize(new_total);
+    res.tree.has_node.assign(new_total, as<u8>(0u));
+    res.tree.is_leaf.assign(new_total, 0.0);
+    res.tree.entropy.assign(new_total, 0.0);
+
+    for (usize k = 0u; k < old_total; ++k) {
+        if (tree.has_node[k] != 0u) {
+            res.tree.nodes[k].assign(tree.nodes[k].as_ref());
+            res.tree.has_node[k] = as<u8>(1u);
+        }
+        res.tree.is_leaf[k] = tree.is_leaf[k];
+        res.tree.entropy[k] = tree.entropy[k];
+    }
+
+    KEEL_TRY_ASSIGN(Dwt1Result d, dwt(res.tree.nodes[node_idx].as_ref(), fb.lo_d.as_ref(),
+                                      fb.hi_d.as_ref(), alloc));
+    res.ca.assign(d.ca.as_ref());
+    res.cd.assign(d.cd.as_ref());
+
+    res.tree.is_leaf[node_idx] = 0.0;
+    res.tree.is_leaf[left] = 1.0;
+    res.tree.is_leaf[right] = 1.0;
+    res.tree.has_node[left] = as<u8>(1u);
+    res.tree.has_node[right] = as<u8>(1u);
+    res.tree.nodes[left] = move(d.ca);
+    res.tree.nodes[right] = move(d.cd);
+    res.tree.entropy[left] = entropy(res.tree.nodes[left].as_ref(), ent_kind, ent_param);
+    res.tree.entropy[right] = entropy(res.tree.nodes[right].as_ref(), ent_kind, ent_param);
+    return res;
+}
+
+Result<BestTreeResult> besttree_prune(const WpTree& tree, Allocator* alloc) {
+    const usize num_nodes = tree.nodes.size();
+    if (num_nodes == 0u || tree.has_node.size() != num_nodes ||
+        tree.is_leaf.size() != num_nodes || tree.entropy.size() != num_nodes) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    BestTreeResult res(alloc);
+    res.tree.depth = tree.depth;
+    res.tree.nodes.resize(num_nodes);
+    res.tree.has_node.assign(tree.has_node.as_ref());
+    res.tree.is_leaf.assign(tree.is_leaf.as_ref());
+    res.tree.entropy.assign(tree.entropy.as_ref());
+    for (usize k = 0u; k < num_nodes; ++k) {
+        if (tree.has_node[k] != 0u) {
+            res.tree.nodes[k].assign(tree.nodes[k].as_ref());
+        }
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<usize> stack(scratch.allocator());
+
+    for (usize k = num_nodes; k-- > 0u;) {
+        if (res.tree.has_node[k] == 0u || res.tree.is_leaf[k] != 0.0) {
+            continue;
+        }
+        const usize left = 2u * k + 1u;
+        const usize right = 2u * k + 2u;
+        if (left < num_nodes && right < num_nodes &&
+            res.tree.has_node[left] != 0u && res.tree.has_node[right] != 0u) {
+            const f64 child_ent = res.tree.entropy[left] + res.tree.entropy[right];
+            if (child_ent < res.tree.entropy[k]) {
+                res.tree.entropy[k] = child_ent;
+            } else {
+                res.tree.is_leaf[k] = 1.0;
+                stack.clear();
+                stack.push_back(left);
+                stack.push_back(right);
+                while (!stack.empty()) {
+                    const usize u = stack.back();
+                    stack.pop_back();
+                    if (u >= num_nodes || res.tree.has_node[u] == 0u) continue;
+                    res.tree.has_node[u] = as<u8>(0u);
+                    res.tree.nodes[u].clear();
+                    res.tree.is_leaf[u] = 0.0;
+                    const usize ul = 2u * u + 1u;
+                    const usize ur = 2u * u + 2u;
+                    if (ul < num_nodes) stack.push_back(ul);
+                    if (ur < num_nodes) stack.push_back(ur);
+                }
+            }
+        }
+    }
+
+    for (usize k = 0u; k < num_nodes; ++k) {
+        if (res.tree.has_node[k] != 0u) {
+            res.active_entropy.push_back(res.tree.entropy[k]);
+        }
+    }
+    return res;
 }
 
 } // namespace stem::wavelet
