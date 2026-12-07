@@ -128,4 +128,80 @@ Result<Array<c64>> wextend_1d(ArrayRef<c64> x, i64 lf, ExtendSide side, ExtendMo
     return extend_1d_impl<c64>(x, lf, side, mode, alloc);
 }
 
+namespace {
+
+template <typename T>
+Result<Mat2DResult<T>> extend_2d_impl(MatRef<T> x, i64 lf_rows, i64 lf_cols, bool ext_rows,
+                                      bool ext_cols, ExtendSide side_rows, ExtendSide side_cols,
+                                      ExtendMode mode, Allocator* alloc) {
+    usize rows = x.rows();
+    usize cols = x.cols();
+    if (lf_rows < 0 || lf_cols < 0) return ErrorCode::InvalidArgument;
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<T> cur(rows * cols, T{}, scratch.allocator());
+    const T* src = x.data();
+    for (usize i = 0u; i < rows * cols; ++i) cur[i] = src[i];
+
+    if (ext_rows && lf_rows > 0 && cols > 0u) {
+        usize new_rows = rows;
+        Array<T> next_mat(scratch.allocator());
+        for (usize c = 0u; c < cols; ++c) {
+            KEEL_TRY_ASSIGN(Array<T> col_ext,
+                            extend_1d_impl<T>(ArrayRef<T>(cur.data() + c * rows, rows), lf_rows,
+                                              side_rows, mode, scratch.allocator()));
+            if (c == 0u) {
+                new_rows = col_ext.size();
+                next_mat.assign(new_rows * cols, T{});
+            }
+            for (usize r = 0u; r < new_rows; ++r) {
+                next_mat[c * new_rows + r] = col_ext[r];
+            }
+        }
+        cur = keel::move(next_mat);
+        rows = new_rows;
+    }
+
+    if (ext_cols && lf_cols > 0 && rows > 0u) {
+        Array<T> row_in(cols, T{}, scratch.allocator());
+        usize new_cols = cols;
+        Array<T> next_mat(scratch.allocator());
+        for (usize r = 0u; r < rows; ++r) {
+            for (usize c = 0u; c < cols; ++c) row_in[c] = cur[c * rows + r];
+            KEEL_TRY_ASSIGN(Array<T> row_ext,
+                            extend_1d_impl<T>(row_in.as_ref(), lf_cols, side_cols, mode,
+                                              scratch.allocator()));
+            if (r == 0u) {
+                new_cols = row_ext.size();
+                next_mat.assign(rows * new_cols, T{});
+            }
+            for (usize c = 0u; c < new_cols; ++c) {
+                next_mat[c * rows + r] = row_ext[c];
+            }
+        }
+        cur = keel::move(next_mat);
+        cols = new_cols;
+    }
+
+    Array<T> out(rows * cols, T{}, alloc);
+    for (usize i = 0u; i < rows * cols; ++i) out[i] = cur[i];
+    return Mat2DResult<T>{keel::move(out), rows, cols};
+}
+
+} // namespace
+
+Result<Mat2DResult<f64>> wextend_2d(MatRef<f64> x, i64 lf_rows, i64 lf_cols, bool ext_rows,
+                                    bool ext_cols, ExtendSide side_rows, ExtendSide side_cols,
+                                    ExtendMode mode, Allocator* alloc) {
+    return extend_2d_impl<f64>(x, lf_rows, lf_cols, ext_rows, ext_cols, side_rows, side_cols, mode,
+                               alloc);
+}
+
+Result<Mat2DResult<c64>> wextend_2d(MatRef<c64> x, i64 lf_rows, i64 lf_cols, bool ext_rows,
+                                    bool ext_cols, ExtendSide side_rows, ExtendSide side_cols,
+                                    ExtendMode mode, Allocator* alloc) {
+    return extend_2d_impl<c64>(x, lf_rows, lf_cols, ext_rows, ext_cols, side_rows, side_cols, mode,
+                               alloc);
+}
+
 } // namespace stem::wavelet

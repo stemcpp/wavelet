@@ -813,6 +813,38 @@ keel::i32 dump_reference(keel::StringRef dir) {
     return 0;
 }
 
+void test_2d_dyad_and_wextend2d() {
+    const keel::f64 m4[4] = {1.0, 2.0, 3.0, 4.0}; // 2x2 col-major
+    auto ext2 = stem::wavelet::wextend_2d(
+        keel::MatRef<keel::f64>(keel::ArrayRef<keel::f64>(m4, 4), 2u, 2u), 1, 1, true, true,
+        stem::wavelet::ExtendSide::Both, stem::wavelet::ExtendSide::Both,
+        stem::wavelet::ExtendMode::Sym);
+    check(ext2.is_ok(), "wextend_2d ok");
+    check(ext2->rows == 4u && ext2->cols == 4u, "wextend_2d dims");
+
+    keel::f64 kept[4]{};
+    stem::wavelet::wkeep_2d_submatrix(
+        keel::MatRef<keel::f64>(ext2->data.as_ref(), 4u, 4u), 1u, 1u,
+        keel::MutMatRef<keel::f64>(keel::MutArrayRef<keel::f64>(kept, 4), 2u, 2u));
+    for (keel::usize i = 0u; i < 4u; ++i) check_near(kept[i], m4[i], 1e-12, "wkeep_2d_submatrix");
+
+    keel::f64 up2[9]{};
+    keel::f64 dn2[4]{};
+    check(stem::wavelet::dyadup_2d(
+              keel::MatRef<keel::f64>(keel::ArrayRef<keel::f64>(m4, 4), 2u, 2u), false,
+              stem::wavelet::DyadAxis::Both,
+              keel::MutMatRef<keel::f64>(keel::MutArrayRef<keel::f64>(up2, 9), 3u, 3u))
+              .is_ok(),
+          "dyadup_2d ok");
+    check(stem::wavelet::dyaddown_2d(
+              keel::MatRef<keel::f64>(keel::ArrayRef<keel::f64>(up2, 9), 3u, 3u), true,
+              stem::wavelet::DyadAxis::Both,
+              keel::MutMatRef<keel::f64>(keel::MutArrayRef<keel::f64>(dn2, 4), 2u, 2u))
+              .is_ok(),
+          "dyaddown_2d ok");
+    for (keel::usize i = 0u; i < 4u; ++i) check_near(dn2[i], m4[i], 1e-12, "dyaddown_2d roundtrip");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -826,6 +858,7 @@ int main(int argc, char** argv) {
     test_multilevel_haar_dyad();
     test_shapes_centfrq_cwt();
     test_wextend();
+    test_2d_dyad_and_wextend2d();
 
     if (g_failures == 0) {
         keel::println("ALL stem::wavelet TESTS PASSED");

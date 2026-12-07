@@ -225,4 +225,71 @@ Result<Array<f64>> imodwt(MatRef<f64> w, const FilterBank& fb, Allocator* alloc)
     return a;
 }
 
+Error iswt_phase_step(ArrayRef<f64> ae, ArrayRef<f64> de, ArrayRef<f64> ao, ArrayRef<f64> doo,
+                      ArrayRef<f64> lo_r, ArrayRef<f64> hi_r, MutArrayRef<f64> out,
+                      Allocator* alloc) {
+    const usize lf = lo_r.size();
+    if (lf < 2u || (lf & 1u) != 0u || hi_r.size() != lf) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (ae.size() != de.size() || ao.size() != doo.size()) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize lon = ae.size() + ao.size();
+    if (out.size() < lon) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (lon == 0u) return Error::ok();
+
+    const usize ext = lf / 2u;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+
+    auto upconvv = [&](ArrayRef<f64> x, ArrayRef<f64> f, Array<f64>& dst) -> Error {
+        const usize m = x.size();
+        const usize un = 2u * m;
+        if (ext > un) return ErrorCode::InvalidArgument;
+        const usize en = un + 2u * ext;
+        Array<f64> e(en, 0.0, scratch.allocator());
+        for (usize i = 0u; i < m; ++i) e[ext + 2u * i] = x[i];
+        if (un > 0u) {
+            for (usize i = 0u; i < ext; ++i) {
+                e[i] = e[ext + ((i + un) - (ext % un)) % un];
+                e[ext + un + i] = e[ext + (i % un)];
+            }
+        }
+        Array<f64> c(en + lf - 1u, 0.0, scratch.allocator());
+        for (usize i = 0u; i < en; ++i) {
+            const f64 v = e[i];
+            if (v == 0.0) continue;
+            for (usize j = 0u; j < lf; ++j) c[i + j] += v * f[j];
+        }
+        dst.assign(lon, 0.0);
+        for (usize i = 0u; i < lon; ++i) dst[i] = c[lf - 1u + i];
+        return Error::ok();
+    };
+
+    auto idwt_loc = [&](ArrayRef<f64> xa, ArrayRef<f64> xd, bool shift, Array<f64>& y1) -> Error {
+        Array<f64> y2(scratch.allocator());
+        KEEL_TRY(upconvv(xa, lo_r, y1));
+        KEEL_TRY(upconvv(xd, hi_r, y2));
+        if (shift) {
+            const f64 last = y1[lon - 1u] + y2[lon - 1u];
+            for (usize i = lon; i > 1u; --i) y1[i - 1u] = y1[i - 2u] + y2[i - 2u];
+            y1[0] = last;
+        } else {
+            for (usize i = 0u; i < lon; ++i) y1[i] += y2[i];
+        }
+        return Error::ok();
+    };
+
+    Array<f64> x1(scratch.allocator());
+    Array<f64> x2(scratch.allocator());
+    KEEL_TRY(idwt_loc(ae, de, false, x1));
+    KEEL_TRY(idwt_loc(ao, doo, true, x2));
+    for (usize j = 0u; j < lon; ++j) {
+        out[j] = 0.5 * (x1[j] + x2[j]);
+    }
+    return Error::ok();
+}
+
 } // namespace stem::wavelet

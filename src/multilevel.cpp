@@ -638,4 +638,87 @@ Error dyadup_1d(ArrayRef<f64> x, bool pad_ends, MutArrayRef<f64> out) noexcept {
     return Error::ok();
 }
 
+Error dyaddown_2d(MatRef<f64> x, bool keep_odd, DyadAxis axis, MutMatRef<f64> out) noexcept {
+    const usize rows = x.rows();
+    const usize cols = x.cols();
+    const usize out_r_sub = keep_odd ? (rows / 2u + (rows & 1u)) : (rows / 2u);
+    const usize out_c_sub = keep_odd ? (cols / 2u + (cols & 1u)) : (cols / 2u);
+    const usize res_r = (axis == DyadAxis::Cols) ? rows : out_r_sub;
+    const usize res_c = (axis == DyadAxis::Rows) ? cols : out_c_sub;
+    if (out.rows() != res_r || out.cols() != res_c) return ErrorCode::InvalidArgument;
+    if (res_r == 0u || res_c == 0u) return Error::ok();
+
+    const usize start_r = keep_odd ? 0u : 1u;
+    const usize start_c = keep_odd ? 0u : 1u;
+    const f64* src = x.data();
+    f64* dst = out.data();
+
+    if (axis == DyadAxis::Cols) {
+        for (usize kc = 0u; kc < res_c; ++kc) {
+            const usize sc = start_c + 2u * kc;
+            for (usize r = 0u; r < rows; ++r) {
+                dst[kc * res_r + r] = src[sc * rows + r];
+            }
+        }
+    } else if (axis == DyadAxis::Rows) {
+        for (usize c = 0u; c < cols; ++c) {
+            for (usize kr = 0u; kr < res_r; ++kr) {
+                const usize sr = start_r + 2u * kr;
+                dst[c * res_r + kr] = src[c * rows + sr];
+            }
+        }
+    } else {
+        for (usize kc = 0u; kc < res_c; ++kc) {
+            const usize sc = start_c + 2u * kc;
+            for (usize kr = 0u; kr < res_r; ++kr) {
+                const usize sr = start_r + 2u * kr;
+                dst[kc * res_r + kr] = src[sc * rows + sr];
+            }
+        }
+    }
+    return Error::ok();
+}
+
+Error dyadup_2d(MatRef<f64> x, bool pad_ends, DyadAxis axis, MutMatRef<f64> out) noexcept {
+    const usize rows = x.rows();
+    const usize cols = x.cols();
+    const usize out_r_up = (rows == 0u) ? 0u : (pad_ends ? (2u * rows + 1u) : (2u * rows - 1u));
+    const usize out_c_up = (cols == 0u) ? 0u : (pad_ends ? (2u * cols + 1u) : (2u * cols - 1u));
+    const usize res_r = (axis == DyadAxis::Cols) ? rows : out_r_up;
+    const usize res_c = (axis == DyadAxis::Rows) ? cols : out_c_up;
+    if (out.rows() != res_r || out.cols() != res_c) return ErrorCode::InvalidArgument;
+    if (res_r == 0u || res_c == 0u) return Error::ok();
+
+    const usize start_r = pad_ends ? 1u : 0u;
+    const usize start_c = pad_ends ? 1u : 0u;
+    const f64* src = x.data();
+    f64* dst = out.data();
+    for (usize i = 0u; i < res_r * res_c; ++i) dst[i] = 0.0;
+
+    if (axis == DyadAxis::Cols) {
+        for (usize c = 0u; c < cols; ++c) {
+            const usize dc = start_c + 2u * c;
+            for (usize r = 0u; r < rows; ++r) {
+                dst[dc * res_r + r] = src[c * rows + r];
+            }
+        }
+    } else if (axis == DyadAxis::Rows) {
+        for (usize c = 0u; c < cols; ++c) {
+            for (usize r = 0u; r < rows; ++r) {
+                const usize dr = start_r + 2u * r;
+                dst[c * res_r + dr] = src[c * rows + r];
+            }
+        }
+    } else {
+        for (usize c = 0u; c < cols; ++c) {
+            const usize dc = start_c + 2u * c;
+            for (usize r = 0u; r < rows; ++r) {
+                const usize dr = start_r + 2u * r;
+                dst[dc * res_r + dr] = src[c * rows + r];
+            }
+        }
+    }
+    return Error::ok();
+}
+
 } // namespace stem::wavelet

@@ -23,6 +23,7 @@ using keel::i32;
 using keel::i64;
 using keel::MatRef;
 using keel::MutArrayRef;
+using keel::MutMatRef;
 using keel::Result;
 using keel::StringRef;
 using keel::u8;
@@ -167,6 +168,12 @@ struct SwtResult {
 [[nodiscard]] Result<SwtResult> swt_ad(ArrayRef<f64> x, i32 level, ArrayRef<f64> lo_d,
                                        ArrayRef<f64> hi_d, Allocator* alloc = nullptr);
 
+/// Single-phase inverse SWT reconstruction kernel (`out.size() == ae.size() + ao.size()`).
+/// Reconstructs one coarsest->finest phase from even `(ae, de)` and odd `(ao, doo)` sub-phases.
+[[nodiscard]] Error iswt_phase_step(ArrayRef<f64> ae, ArrayRef<f64> de, ArrayRef<f64> ao,
+                                    ArrayRef<f64> doo, ArrayRef<f64> lo_r, ArrayRef<f64> hi_r,
+                                    MutArrayRef<f64> out, Allocator* alloc = nullptr);
+
 struct ModwtResult {
     Array<f64> w; ///< Column-major ((levels + 1) x length)
     usize levels = 0;
@@ -302,6 +309,17 @@ struct Wavedec2Result {
 [[nodiscard]] Error dyadup_1d(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error dyadup_1d(ArrayRef<f64> x, bool pad_ends, MutArrayRef<f64> out) noexcept;
 
+enum class DyadAxis : u8 {
+    Cols = 0,
+    Rows = 1,
+    Both = 2,
+};
+
+[[nodiscard]] Error dyaddown_2d(MatRef<f64> x, bool keep_odd, DyadAxis axis,
+                                MutMatRef<f64> out) noexcept;
+[[nodiscard]] Error dyadup_2d(MatRef<f64> x, bool pad_ends, DyadAxis axis,
+                              MutMatRef<f64> out) noexcept;
+
 // ============================================================================
 // Continuous Wavelet Shapes, Center Frequency & Continuous Wavelet Transform
 // ============================================================================
@@ -412,5 +430,42 @@ enum class ExtendSide : u8 {
                                             ExtendMode mode, Allocator* alloc = nullptr);
 [[nodiscard]] Result<Array<c64>> wextend_1d(ArrayRef<c64> x, i64 lf, ExtendSide side,
                                             ExtendMode mode, Allocator* alloc = nullptr);
+
+template <typename T>
+struct Mat2DResult {
+    Array<T> data; // rows x cols column-major
+    usize rows = 0;
+    usize cols = 0;
+
+    Mat2DResult() noexcept = default;
+    explicit Mat2DResult(Allocator* alloc) noexcept : data(alloc) {}
+    Mat2DResult(Array<T> data_in, usize r_in, usize c_in) noexcept
+        : data(keel::move(data_in)), rows(r_in), cols(c_in) {}
+};
+
+[[nodiscard]] Result<Mat2DResult<f64>> wextend_2d(MatRef<f64> x, i64 lf_rows, i64 lf_cols,
+                                                  bool ext_rows, bool ext_cols,
+                                                  ExtendSide side_rows, ExtendSide side_cols,
+                                                  ExtendMode mode, Allocator* alloc = nullptr);
+[[nodiscard]] Result<Mat2DResult<c64>> wextend_2d(MatRef<c64> x, i64 lf_rows, i64 lf_cols,
+                                                  bool ext_rows, bool ext_cols,
+                                                  ExtendSide side_rows, ExtendSide side_cols,
+                                                  ExtendMode mode, Allocator* alloc = nullptr);
+
+template <typename T>
+inline void wkeep_2d_submatrix(MatRef<T> x, usize first_row, usize first_col,
+                               MutMatRef<T> out) noexcept {
+    const usize in_rows = x.rows();
+    const usize out_rows = out.rows();
+    const usize out_cols = out.cols();
+    const T* src = x.data();
+    T* dst = out.data();
+    for (usize c = 0u; c < out_cols; ++c) {
+        const usize sc = first_col + c;
+        for (usize r = 0u; r < out_rows; ++r) {
+            dst[c * out_rows + r] = src[sc * in_rows + first_row + r];
+        }
+    }
+}
 
 } // namespace stem::wavelet
