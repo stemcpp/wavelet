@@ -932,6 +932,14 @@ void test_stage3b_added_kernels() {
     auto s2f = stem::wavelet::scal2frq(keel::ArrayRef<keel::f64>(sc, 2u), "db4", 0.5);
     check(s2f.is_ok() && s2f->size() == 2u, "scal2frq");
     check_near(s2f.value()[0], 5.0 / 7.0, 1e-12, "scal2frq[0]");
+
+    // ddencmp_threshold (denoise & compress branches)
+    const keel::f64 med = keel::kInvSqrt2;
+    check_near(stem::wavelet::ddencmp_threshold(true, 8u, med), 2.137919772574, 1e-9, "ddencmp_threshold den n=8");
+    check_near(stem::wavelet::ddencmp_threshold(true, 5u, med), 1.880854323469, 1e-9, "ddencmp_threshold den n=5");
+    check_near(stem::wavelet::ddencmp_threshold(false, 8u, med), med, 1e-15, "ddencmp_threshold cmp n=8");
+    check_near(stem::wavelet::ddencmp_threshold(true, 1u, med), 0.0, 1e-15, "ddencmp_threshold den n=1");
+    check_near(stem::wavelet::ddencmp_threshold(true, 0u, med), 0.0, 1e-15, "ddencmp_threshold den n=0");
 }
 
 } // namespace

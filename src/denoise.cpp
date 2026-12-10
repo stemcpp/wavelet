@@ -162,6 +162,17 @@ Result<Array<f64>> wnoisest_levels(ArrayRef<f64> c, ArrayRef<usize> l, ArrayRef<
     return out;
 }
 
+f64 ddencmp_threshold(bool is_denoise, usize n, f64 med_abs_detail) noexcept {
+    if (!is_denoise) {
+        return med_abs_detail;
+    }
+    if (n <= 1u) {
+        return is_nan(med_abs_detail) ? Limits<f64>::quiet_nan() : 0.0;
+    }
+    const f64 sigma = med_abs_detail / 0.6745;
+    return keel::sqrt(2.0 * keel::log(as<f64>(n))) * sigma;
+}
+
 Result<Array<f64>> denoise_visushrink(ArrayRef<f64> x, i32 level, const FilterBank& fb,
                                       Allocator* alloc) {
     const usize n = x.size();

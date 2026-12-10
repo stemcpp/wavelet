@@ -270,6 +270,11 @@ struct ModwtResult {
                                                  ArrayRef<f64> levels_1based,
                                                  Allocator* alloc = nullptr);
 
+/// Default wavelet denoising / compression threshold (`ddencmp` for `'wv'`):
+/// when `is_denoise` is true, returns `sqrt(2 * log(n)) * (med_abs_detail / 0.6745)`
+/// (or `0.0` for `n <= 1`); otherwise returns `med_abs_detail`.
+[[nodiscard]] f64 ddencmp_threshold(bool is_denoise, usize n, f64 med_abs_detail) noexcept;
+
 /// Universal-threshold (VisuShrink) soft-thresholding 1D wavelet denoiser.
 [[nodiscard]] Result<Array<f64>> denoise_visushrink(ArrayRef<f64> x, i32 level,
                                                     const FilterBank& fb,
