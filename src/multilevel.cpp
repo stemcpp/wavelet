@@ -118,7 +118,12 @@ Result<f64> wenergy(ArrayRef<f64> c, ArrayRef<usize> l, MutArrayRef<f64> ed_out)
 
 Result<Array<f64>> upcoef(ArrayRef<f64> x, const FilterBank& fb, bool is_detail, i32 level,
                           i64 target_len, Allocator* alloc) {
-    if (level < 0 || x.empty() || fb.lo_r.empty() || fb.hi_r.empty() || target_len == 0) {
+    return upcoef(x, fb.lo_r.as_ref(), fb.hi_r.as_ref(), is_detail, level, target_len, alloc);
+}
+
+Result<Array<f64>> upcoef(ArrayRef<f64> x, ArrayRef<f64> lo_r, ArrayRef<f64> hi_r, bool is_detail,
+                          i32 level, i64 target_len, Allocator* alloc) {
+    if (level < 0 || x.empty() || lo_r.empty() || hi_r.empty() || target_len == 0) {
         return ErrorCode::InvalidArgument;
     }
     Array<f64> y(alloc);
@@ -135,8 +140,7 @@ Result<Array<f64>> upcoef(ArrayRef<f64> x, const FilterBank& fb, bool is_detail,
             cur[i] = x[i];
         }
         for (i32 i = 0; i < level; ++i) {
-            const ArrayRef<f64> filt =
-                (i == 0 && is_detail) ? fb.hi_r.as_ref() : fb.lo_r.as_ref();
+            const ArrayRef<f64> filt = (i == 0 && is_detail) ? hi_r : lo_r;
             if (cur.size() > Limits<usize>::kMax / 2) {
                 return ErrorCode::Overflow;
             }
@@ -275,7 +279,12 @@ usize wmaxlev(usize signal_len, usize filter_len) noexcept {
 }
 
 Result<Wavedec2Result> wavedec2(MatRef<f64> x, i32 level, const FilterBank& fb, Allocator* alloc) {
-    if (level < 1 || x.empty() || fb.lo_d.size() < 2 || fb.hi_d.size() != fb.lo_d.size()) {
+    return wavedec2(x, level, fb.lo_d.as_ref(), fb.hi_d.as_ref(), alloc);
+}
+
+Result<Wavedec2Result> wavedec2(MatRef<f64> x, i32 level, ArrayRef<f64> lo_d, ArrayRef<f64> hi_d,
+                                Allocator* alloc) {
+    if (level < 1 || x.empty() || lo_d.size() < 2 || hi_d.size() != lo_d.size()) {
         return ErrorCode::InvalidArgument;
     }
     const usize rows = x.rows();
@@ -306,7 +315,8 @@ Result<Wavedec2Result> wavedec2(MatRef<f64> x, i32 level, const FilterBank& fb, 
 
     for (usize k = 0; k < lv; ++k) {
         KEEL_TRY_ASSIGN(Dwt2Result step,
-                        dwt2(MatRef<f64>(running.as_ref(), cur_r, cur_c), fb, scratch.allocator()));
+                        dwt2(MatRef<f64>(running.as_ref(), cur_r, cur_c), lo_d, hi_d,
+                             ExtendMode::Sym, scratch.allocator()));
         det_r[k] = step.rows;
         det_c[k] = step.cols;
         hs.push_back(move(step.ch));
@@ -353,6 +363,11 @@ Result<Wavedec2Result> wavedec2(MatRef<f64> x, i32 level, const FilterBank& fb, 
 
 Result<Idwt2Result> appcoef2(ArrayRef<f64> c, ArrayRef<usize> s_rows, ArrayRef<usize> s_cols,
                              const FilterBank& fb, i32 level, Allocator* alloc) {
+    return appcoef2(c, s_rows, s_cols, fb.lo_r.as_ref(), fb.hi_r.as_ref(), level, alloc);
+}
+
+Result<Idwt2Result> appcoef2(ArrayRef<f64> c, ArrayRef<usize> s_rows, ArrayRef<usize> s_cols,
+                             ArrayRef<f64> lo_r, ArrayRef<f64> hi_r, i32 level, Allocator* alloc) {
     if (s_rows.size() < 3 || s_cols.size() != s_rows.size() ||
         s_rows.size() > as<usize>(Limits<i32>::kMax)) {
         return ErrorCode::InvalidArgument;
@@ -362,7 +377,7 @@ Result<Idwt2Result> appcoef2(ArrayRef<f64> c, ArrayRef<usize> s_rows, ArrayRef<u
     if (target < 0 || target > n_max) {
         return ErrorCode::InvalidArgument;
     }
-    if (target < n_max && (fb.lo_r.size() < 2 || fb.hi_r.size() != fb.lo_r.size())) {
+    if (target < n_max && (lo_r.size() < 2 || hi_r.size() != lo_r.size())) {
         return ErrorCode::InvalidArgument;
     }
 
@@ -417,7 +432,8 @@ Result<Idwt2Result> appcoef2(ArrayRef<f64> c, ArrayRef<usize> s_rows, ArrayRef<u
         }
 
         KEEL_TRY_ASSIGN(Idwt2Result step,
-                        idwt2(ca_m, ch_m, cv_m, cd_m, fb, as<i64>(tgt_r), as<i64>(tgt_c),
+                        idwt2(ca_m, ch_m, cv_m, cd_m, lo_r, hi_r, as<i64>(tgt_r), as<i64>(tgt_c),
+                              ExtendMode::Sym,
                               (next_lev == target) ? alloc : scratch.allocator()));
         running = move(step.out);
         cur_r = step.rows;
@@ -430,7 +446,12 @@ Result<Idwt2Result> appcoef2(ArrayRef<f64> c, ArrayRef<usize> s_rows, ArrayRef<u
 
 Result<Idwt2Result> waverec2(ArrayRef<f64> c, ArrayRef<usize> s_rows, ArrayRef<usize> s_cols,
                              const FilterBank& fb, Allocator* alloc) {
-    return appcoef2(c, s_rows, s_cols, fb, 0, alloc);
+    return appcoef2(c, s_rows, s_cols, fb.lo_r.as_ref(), fb.hi_r.as_ref(), 0, alloc);
+}
+
+Result<Idwt2Result> waverec2(ArrayRef<f64> c, ArrayRef<usize> s_rows, ArrayRef<usize> s_cols,
+                             ArrayRef<f64> lo_r, ArrayRef<f64> hi_r, Allocator* alloc) {
+    return appcoef2(c, s_rows, s_cols, lo_r, hi_r, 0, alloc);
 }
 
 Result<Idwt2Result> detcoef2(ArrayRef<f64> c, ArrayRef<usize> s_rows, ArrayRef<usize> s_cols,
@@ -819,6 +840,19 @@ Result<SubbandSlice2D> detcoef2_slice(ArrayRef<usize> s_rows, ArrayRef<usize> s_
     }
     off += kind_off;
     return SubbandSlice2D{off, dr, dc};
+}
+
+Result<SubbandSlice2D> detcoef2_compact_slice(ArrayRef<usize> s_rows, ArrayRef<usize> s_cols,
+                                              i32 level_1based) noexcept {
+    KEEL_TRY_ASSIGN(SubbandSlice2D sl,
+                    detcoef2_slice(s_rows, s_cols, Detail2D::Horizontal, level_1based));
+    usize band_n = 0u;
+    usize three_n = 0u;
+    if (mul_overflow(sl.rows, sl.cols, band_n) ||
+        mul_overflow(as<usize>(3), band_n, three_n)) {
+        return ErrorCode::Overflow;
+    }
+    return SubbandSlice2D{sl.offset, 1u, three_n};
 }
 
 Result<HaartPyramidReal> haart_pyramid(MatRef<f64> x, i32 level, bool integer_lifting,

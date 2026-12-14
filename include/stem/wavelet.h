@@ -60,7 +60,29 @@ struct FilterBank {
 [[nodiscard]] Error qmf(ArrayRef<f64> x, i32 parity, MutArrayRef<f64> out) noexcept;
 
 // ============================================================================
-// 1D Single-Level & Multilevel DWT (symmetric boundary extension)
+// 1-D Signal Boundary Extension (wextend)
+// ============================================================================
+
+enum class ExtendMode : u8 {
+    Sym = 0, // half-point symmetric ('sym', 'symh')
+    SymW,    // whole-point symmetric ('symw')
+    Asym,    // half-point antisymmetric ('asym', 'asymh')
+    AsymW,   // whole-point antisymmetric ('asymw')
+    Sp0,     // order-0 spline (edge replication)
+    Sp1,     // order-1 spline (linear extrapolation: 'sp1', 'spd')
+    Per,     // periodic with edge-pad on odd length ('per')
+    Zpd,     // zero padding ('zpd')
+    Ppd,     // pure periodic ('ppd')
+};
+
+enum class ExtendSide : u8 {
+    Both = 0,
+    Left,
+    Right,
+};
+
+// ============================================================================
+// 1D Single-Level & Multilevel DWT
 // ============================================================================
 
 struct Dwt1Result {
@@ -75,9 +97,14 @@ struct Dwt1Result {
 
 [[nodiscard]] Result<Dwt1Result> dwt(ArrayRef<f64> x, ArrayRef<f64> lo_d, ArrayRef<f64> hi_d,
                                      Allocator* alloc = nullptr);
+[[nodiscard]] Result<Dwt1Result> dwt(ArrayRef<f64> x, ArrayRef<f64> lo_d, ArrayRef<f64> hi_d,
+                                     ExtendMode mode, Allocator* alloc = nullptr);
 
 [[nodiscard]] Result<Array<f64>> idwt(ArrayRef<f64> ca, ArrayRef<f64> cd, ArrayRef<f64> lo_r,
                                       ArrayRef<f64> hi_r, i64 target_len = -1,
+                                      Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<f64>> idwt(ArrayRef<f64> ca, ArrayRef<f64> cd, ArrayRef<f64> lo_r,
+                                      ArrayRef<f64> hi_r, i64 target_len, ExtendMode mode,
                                       Allocator* alloc = nullptr);
 
 struct Wavedec1Result {
@@ -90,12 +117,19 @@ struct Wavedec1Result {
 
 [[nodiscard]] Result<Wavedec1Result> wavedec(ArrayRef<f64> x, i32 level, const FilterBank& fb,
                                              Allocator* alloc = nullptr);
+[[nodiscard]] Result<Wavedec1Result> wavedec(ArrayRef<f64> x, i32 level, ArrayRef<f64> lo_d,
+                                             ArrayRef<f64> hi_d, Allocator* alloc = nullptr);
 
 [[nodiscard]] Result<Array<f64>> waverec(ArrayRef<f64> c, ArrayRef<usize> l, const FilterBank& fb,
                                          Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<f64>> waverec(ArrayRef<f64> c, ArrayRef<usize> l, ArrayRef<f64> lo_r,
+                                         ArrayRef<f64> hi_r, Allocator* alloc = nullptr);
 
 [[nodiscard]] Result<Array<f64>> appcoef(ArrayRef<f64> c, ArrayRef<usize> l, ArrayRef<f64> lo_r,
                                          ArrayRef<f64> hi_r, i32 level = -1,
+                                         Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<f64>> appcoef(ArrayRef<f64> c, ArrayRef<usize> l, ArrayRef<f64> lo_r,
+                                         ArrayRef<f64> hi_r, i32 level, ExtendMode mode,
                                          Allocator* alloc = nullptr);
 
 /// Extract 0-based detail subband `level` (`0 .. n_max - 1`, where `0` is finest detail `cD_1`
@@ -127,6 +161,9 @@ struct Dwt2Result {
 
 [[nodiscard]] Result<Dwt2Result> dwt2(MatRef<f64> x, const FilterBank& fb,
                                       Allocator* alloc = nullptr);
+[[nodiscard]] Result<Dwt2Result> dwt2(MatRef<f64> x, ArrayRef<f64> lo_d, ArrayRef<f64> hi_d,
+                                      ExtendMode mode = ExtendMode::Sym,
+                                      Allocator* alloc = nullptr);
 
 struct Idwt2Result {
     Array<f64> out; ///< Column-major matrix (rows x cols)
@@ -157,10 +194,20 @@ struct Mat2DResult {
                                         MatRef<f64> cd, const FilterBank& fb,
                                         i64 target_rows = -1, i64 target_cols = -1,
                                         Allocator* alloc = nullptr);
+[[nodiscard]] Result<Idwt2Result> idwt2(MatRef<f64> ca, MatRef<f64> ch, MatRef<f64> cv,
+                                        MatRef<f64> cd, ArrayRef<f64> lo_r, ArrayRef<f64> hi_r,
+                                        i64 target_rows = -1, i64 target_cols = -1,
+                                        ExtendMode mode = ExtendMode::Sym,
+                                        Allocator* alloc = nullptr);
 
 [[nodiscard]] Result<Mat2DResult<c64>> idwt2(MatRef<c64> ca, MatRef<c64> ch, MatRef<c64> cv,
                                              MatRef<c64> cd, const FilterBank& fb,
                                              i64 target_rows = -1, i64 target_cols = -1,
+                                             Allocator* alloc = nullptr);
+[[nodiscard]] Result<Mat2DResult<c64>> idwt2(MatRef<c64> ca, MatRef<c64> ch, MatRef<c64> cv,
+                                             MatRef<c64> cd, ArrayRef<f64> lo_r, ArrayRef<f64> hi_r,
+                                             i64 target_rows = -1, i64 target_cols = -1,
+                                             ExtendMode mode = ExtendMode::Sym,
                                              Allocator* alloc = nullptr);
 
 // ============================================================================
@@ -270,6 +317,10 @@ struct ModwtResult {
                                                  ArrayRef<f64> levels_1based,
                                                  Allocator* alloc = nullptr);
 
+/// Noise standard deviation estimates across all detail levels `1..N` of `(c, l)`.
+[[nodiscard]] Result<Array<f64>> wnoisest_levels(ArrayRef<f64> c, ArrayRef<usize> l,
+                                                 Allocator* alloc = nullptr);
+
 /// Default wavelet denoising / compression threshold (`ddencmp` for `'wv'`):
 /// when `is_denoise` is true, returns `sqrt(2 * log(n)) * (med_abs_detail / 0.6745)`
 /// (or `0.0` for `n <= 1`); otherwise returns `med_abs_detail`.
@@ -279,6 +330,60 @@ struct ModwtResult {
 [[nodiscard]] Result<Array<f64>> denoise_visushrink(ArrayRef<f64> x, i32 level,
                                                     const FilterBank& fb,
                                                     Allocator* alloc = nullptr);
+
+enum class ModwtEntropyKind : u8 {
+    Shannon = 0,
+    Renyi,
+    Tsallis,
+};
+
+[[nodiscard]] Result<Array<f64>> modwt_entropy(ArrayRef<f64> x, i32 level, const FilterBank& fb,
+                                               ModwtEntropyKind kind, f64 exponent = 2.0,
+                                               bool scaled = true, bool reflection = false,
+                                               Allocator* alloc = nullptr);
+
+[[nodiscard]] Result<Array<f64>> wnoisest_rows(MatRef<f64> x, Allocator* alloc = nullptr);
+
+[[nodiscard]] f64 ddencmp_wp_threshold(usize n, f64 med_abs_detail) noexcept;
+
+[[nodiscard]] Result<f64> ddencmp_2d_med_abs(MatRef<f64> x, const FilterBank& fb,
+                                             Allocator* alloc = nullptr);
+
+enum class DenoiseMethod : u8 {
+    Bayes = 0,
+    UniversalThreshold,
+    Sure,
+    Minimax,
+    BlockJS,
+    FDR,
+};
+
+enum class ThresholdRule : u8 {
+    Default = 0,
+    Median,
+    Mean,
+    Soft,
+    Hard,
+};
+
+enum class NoiseEstimate : u8 {
+    LevelIndependent = 0,
+    LevelDependent,
+};
+
+struct DenoiseOptions {
+    DenoiseMethod method = DenoiseMethod::Bayes;
+    ThresholdRule rule = ThresholdRule::Default;
+    NoiseEstimate noise = NoiseEstimate::LevelIndependent;
+    i32 level = -1;
+};
+
+[[nodiscard]] Result<Array<f64>> denoise_wavelet(ArrayRef<f64> x, const FilterBank& fb,
+                                                 const DenoiseOptions& opts = {},
+                                                 Allocator* alloc = nullptr);
+[[nodiscard]] Result<Mat2DResult<f64>> denoise_wavelet_cols(MatRef<f64> x, const FilterBank& fb,
+                                                            const DenoiseOptions& opts = {},
+                                                            Allocator* alloc = nullptr);
 
 enum class EntropyKind : u8 {
     Shannon = 0,
@@ -303,6 +408,9 @@ enum class EntropyKind : u8 {
 /// Direct upsampling and synthesis filtering (`is_detail == false` for approximation, `true` for detail).
 [[nodiscard]] Result<Array<f64>> upcoef(ArrayRef<f64> x, const FilterBank& fb, bool is_detail,
                                         i32 level, i64 target_len = -1,
+                                        Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<f64>> upcoef(ArrayRef<f64> x, ArrayRef<f64> lo_r, ArrayRef<f64> hi_r,
+                                        bool is_detail, i32 level, i64 target_len = -1,
                                         Allocator* alloc = nullptr);
 
 /// Single-branch 1D reconstruction from a `wavedec` `(c, l)` decomposition.
@@ -334,14 +442,23 @@ struct Wavedec2Result {
 
 [[nodiscard]] Result<Wavedec2Result> wavedec2(MatRef<f64> x, i32 level, const FilterBank& fb,
                                               Allocator* alloc = nullptr);
+[[nodiscard]] Result<Wavedec2Result> wavedec2(MatRef<f64> x, i32 level, ArrayRef<f64> lo_d,
+                                              ArrayRef<f64> hi_d, Allocator* alloc = nullptr);
 
 [[nodiscard]] Result<Idwt2Result> appcoef2(ArrayRef<f64> c, ArrayRef<usize> s_rows,
                                            ArrayRef<usize> s_cols, const FilterBank& fb,
                                            i32 level = -1, Allocator* alloc = nullptr);
+[[nodiscard]] Result<Idwt2Result> appcoef2(ArrayRef<f64> c, ArrayRef<usize> s_rows,
+                                           ArrayRef<usize> s_cols, ArrayRef<f64> lo_r,
+                                           ArrayRef<f64> hi_r, i32 level = -1,
+                                           Allocator* alloc = nullptr);
 
 [[nodiscard]] Result<Idwt2Result> waverec2(ArrayRef<f64> c, ArrayRef<usize> s_rows,
                                            ArrayRef<usize> s_cols, const FilterBank& fb,
                                            Allocator* alloc = nullptr);
+[[nodiscard]] Result<Idwt2Result> waverec2(ArrayRef<f64> c, ArrayRef<usize> s_rows,
+                                           ArrayRef<usize> s_cols, ArrayRef<f64> lo_r,
+                                           ArrayRef<f64> hi_r, Allocator* alloc = nullptr);
 
 /// Extract 2D 0-based detail subband `level` (`0 .. n_max - 1`, where `0` is finest detail `cD_1`
 /// and `n_max - 1` is coarsest detail `cD_N`).
@@ -376,6 +493,11 @@ struct SubbandSlice2D {
                                                     ArrayRef<usize> s_cols,
                                                     Detail2D kind,
                                                     i32 level_1based) noexcept;
+
+/// Compute 0-based flat offset and `(1, 3 * dr * dc)` compact slice for 1-based `level`.
+[[nodiscard]] Result<SubbandSlice2D> detcoef2_compact_slice(ArrayRef<usize> s_rows,
+                                                            ArrayRef<usize> s_cols,
+                                                            i32 level_1based) noexcept;
 
 struct HaartPyramidReal {
     Array<f64> a;
@@ -587,26 +709,8 @@ struct CwtResult {
                                     const CwtOptions& opts = {}, Allocator* alloc = nullptr);
 
 // ============================================================================
-// 1-D Signal Boundary Extension (wextend)
+// Boundary Extension Functions (wextend)
 // ============================================================================
-
-enum class ExtendMode : u8 {
-    Sym = 0, // half-point symmetric ('sym', 'symh')
-    SymW,    // whole-point symmetric ('symw')
-    Asym,    // half-point antisymmetric ('asym', 'asymh')
-    AsymW,   // whole-point antisymmetric ('asymw')
-    Sp0,     // order-0 spline (edge replication)
-    Sp1,     // order-1 spline (linear extrapolation: 'sp1', 'spd')
-    Per,     // periodic with edge-pad on odd length ('per')
-    Zpd,     // zero padding ('zpd')
-    Ppd,     // pure periodic ('ppd')
-};
-
-enum class ExtendSide : u8 {
-    Both = 0,
-    Left,
-    Right,
-};
 
 [[nodiscard]] Result<Array<f64>> wextend_1d(ArrayRef<f64> x, i64 lf, ExtendSide side,
                                             ExtendMode mode, Allocator* alloc = nullptr);
